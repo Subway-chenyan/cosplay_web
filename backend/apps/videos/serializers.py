@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from .bilibili import BV, parse_link
 from .models import Video
 from apps.tags.models import Tag
 from apps.competitions.models import Event
@@ -32,6 +33,10 @@ class VideoSerializer(serializers.ModelSerializer):
     competition_name = serializers.CharField(source='competition.name', read_only=True)
     tags = TagSerializer(many=True, read_only=True)
     events = VideoEventSerializer(many=True, read_only=True)
+    event_ids = serializers.PrimaryKeyRelatedField(
+        many=True, queryset=Event.objects.all(), source='events',
+        required=False, write_only=True,
+    )
     tag_ids = serializers.PrimaryKeyRelatedField(
         many=True,
         queryset=Tag.objects.filter(is_active=True),
@@ -41,13 +46,25 @@ class VideoSerializer(serializers.ModelSerializer):
         help_text="标签ID列表"
     )
 
+    def validate(self, attrs):
+        if 'url' in attrs or 'bv_number' in attrs:
+            url = attrs.get('url', getattr(self.instance, 'url', ''))
+            bv = attrs.get('bv_number', getattr(self.instance, 'bv_number', ''))
+            try:
+                code, _ = parse_link(url)
+            except ValueError:
+                code = ''
+            if BV.fullmatch(code) and bv != code:
+                raise serializers.ValidationError({'bv_number': 'BV 号与视频链接不一致。'})
+        return attrs
+
     class Meta:
         model = Video
         fields = [
             'id', 'bv_number', 'title', 'description', 'url', 'thumbnail',
             'uploaded_by', 'uploaded_by_username', 'group', 'group_name',
             'competition', 'competition_name', 'year',
-            'tags', 'tag_ids', 'events', 'created_at', 'updated_at'
+            'tags', 'tag_ids', 'events', 'event_ids', 'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'uploaded_by', 'uploaded_by_username']
 

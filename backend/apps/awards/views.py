@@ -1,3 +1,4 @@
+from apps.users.permissions import DataManagerOrReadOnly
 from rest_framework import viewsets, permissions, status, generics
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -20,12 +21,7 @@ class AwardViewSet(viewsets.ModelViewSet):
     queryset = Award.objects.all()
     serializer_class = AwardSerializer
     
-    def get_permissions(self):
-        if self.action in ['create', 'update', 'partial_update', 'destroy']:
-            permission_classes = [permissions.IsAuthenticated]
-        else:
-            permission_classes = [permissions.AllowAny]
-        return [permission() for permission in permission_classes]
+    permission_classes = [DataManagerOrReadOnly]
 
     @action(detail=False, methods=['get'])
     def by_competition(self, request):
@@ -56,12 +52,7 @@ class AwardRecordViewSet(viewsets.ModelViewSet):
     ordering_fields = ['created_at', 'competition_year__year']
     ordering = ['-competition_year__year', '-created_at']
     
-    def get_permissions(self):
-        if self.action in ['create', 'update', 'partial_update', 'destroy']:
-            permission_classes = [permissions.IsAuthenticated]
-        else:
-            permission_classes = [permissions.AllowAny]
-        return [permission() for permission in permission_classes]
+    permission_classes = [DataManagerOrReadOnly]
 
     @action(detail=False, methods=['get'])
     def by_competition(self, request):
@@ -97,7 +88,7 @@ class AwardRecordViewSet(viewsets.ModelViewSet):
         serializer = AwardRecordDetailSerializer(records, many=True)
         return Response(serializer.data)
     
-    @action(detail=False, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    @action(detail=False, methods=['post'], permission_classes=[DataManagerOrReadOnly])
     def update_group_award_counts(self, request):
         """
         手动更新所有社团的获奖数量统计
@@ -127,7 +118,7 @@ class AwardRecordViewSet(viewsets.ModelViewSet):
                 'error': f'更新获奖数量统计失败: {str(e)}'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
     
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    @action(detail=True, methods=['post'], permission_classes=[DataManagerOrReadOnly])
     def update_group_award_count(self, request, pk=None):
         """
         更新指定社团的获奖数量统计
@@ -186,4 +177,4 @@ class AwardVideosView(generics.ListAPIView):
         video_ids = award_records.values_list('video_id', flat=True)
         return Video.objects.filter(
             id__in=video_ids
-        ).select_related('group', 'competition').prefetch_related('tags')
+        ).select_related('group', 'competition', 'uploaded_by').prefetch_related('tags', 'events__competition')

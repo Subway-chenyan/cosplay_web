@@ -1,6 +1,6 @@
 from django.db import models
 from django.contrib.auth import get_user_model
-from django.db.models.signals import post_save, post_delete
+from django.db.models.signals import pre_save, post_save, post_delete
 from django.dispatch import receiver
 import uuid
 
@@ -55,89 +55,34 @@ class Video(models.Model):
         return self.url
 
 
-def update_group_video_count(group):
-    """更新社团的视频数量"""
-    if group:
+def update_group_video_count(group_id):
+    if group_id:
         from apps.groups.models import Group
-        try:
-            group_obj = Group.objects.get(id=group.id)
-            group_obj.video_count = group_obj.videos.count()
-            group_obj.save(update_fields=['video_count'])
-        except Group.DoesNotExist:
-            pass
+        Group.objects.filter(pk=group_id).update(
+            video_count=Video.objects.filter(group_id=group_id).count()
+        )
+
+
+@receiver(pre_save, sender=Video)
+def remember_video_group(sender, instance, raw=False, update_fields=None, **kwargs):
+    # After saving, querying the row again only returns the new group.
+    if raw or instance._state.adding:
+        return
+    if update_fields is None or {'group', 'group_id'}.intersection(update_fields):
+        instance._previous_group_id = sender.objects.filter(pk=instance.pk).values_list(
+            'group_id', flat=True
+        ).first()
 
 
 @receiver(post_save, sender=Video)
-def video_saved(sender, instance, created, **kwargs):
-    """视频保存时的信号处理"""
-    
-    # 如果是新创建的视频
-    if created:
-        # 更新当前社团的视频数量
-        if instance.group:
-            update_group_video_count(instance.group)
-    else:
-        # 如果是更新视频，需要检查社团是否发生变化
-        if instance.pk:
-            try:
-                old_instance = Video.objects.get(pk=instance.pk)
-                old_group = old_instance.group
-                new_group = instance.group
-                old_year = old_instance.year
-                new_year = instance.year
-                
-                # 如果社团发生了变化
-                if old_group != new_group:
-                    # 更新旧社团的视频数量
-                    if old_group:
-                        update_group_video_count(old_group)
-                    # 更新新社团的视频数量
-                    if new_group:
-                        update_group_video_count(new_group)
-                # 如果社团没有变化，但视频确实属于某个社团
-                elif new_group:
-                    update_group_video_count(new_group)
-                
-                # 如果年份发生变化，需要处理标签关联
-                if old_year != new_year:
-                    # 移除旧的年份标签关联
-                    if old_year:
-                        try:
-                            old_year_tag = Tag.objects.get(name=str(old_year), category='年份')
-                            VideoTag.objects.filter(video=instance, tag=old_year_tag).delete()
-                            # 减少旧标签的使用次数
-                            old_year_tag.usage_count = max(0, old_year_tag.usage_count - 1)
-                            old_year_tag.save(update_fields=['usage_count'])
-                        except Tag.DoesNotExist:
-                            pass
-                    
-                    # 添加新的年份标签关联
-                    if new_year:
-                        year_tag = create_or_get_tag(str(new_year), '年份')
-                        VideoTag.objects.get_or_create(video=instance, tag=year_tag)
-                
-                # 如果社团的location发生变化，需要处理地区标签关联
-                if old_group and new_group and old_group.location != new_group.location:
-                    # 移除旧的地区标签关联
-                    if old_group.location:
-                        try:
-                            old_location_tag = Tag.objects.get(name=old_group.location, category='地区')
-                            VideoTag.objects.filter(video=instance, tag=old_location_tag).delete()
-                            # 减少旧标签的使用次数
-                            old_location_tag.usage_count = max(0, old_location_tag.usage_count - 1)
-                            old_location_tag.save(update_fields=['usage_count'])
-                        except Tag.DoesNotExist:
-                            pass
-                    
-                    # 添加新的地区标签关联
-                    if new_group.location:
-                        location_tag = create_or_get_tag(new_group.location, '地区')
-                        VideoTag.objects.get_or_create(video=instance, tag=location_tag)
-                        
-            except Video.DoesNotExist:
-                # 如果找不到旧实例，直接更新新社团
-                if instance.group:
-                    update_group_video_count(instance.group)
+def video_saved(sender, instance, created, raw=False, **kwargs):
+    if raw:
+        return
+    previous = instance.__dict__.pop('_previous_group_id', instance.group_id)
+    if not created and previous != instance.group_id:
+        update_group_video_count(previous)
+    if created or previous != instance.group_id:
+        update_group_video_count(instance.group_id)
 
 
 @receiver(post_delete, sender=Video)
@@ -165,5 +110,4 @@ def video_deleted(sender, instance, **kwargs):
             pass
     
     # 更新社团的视频数量
-    if instance.group:
-        update_group_video_count(instance.group)
+    update_group_video_count(instance.group_id)

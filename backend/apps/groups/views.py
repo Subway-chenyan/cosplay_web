@@ -1,3 +1,4 @@
+from apps.users.permissions import DataManager
 from rest_framework import viewsets, permissions, status, generics
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -55,12 +56,14 @@ class GroupViewSet(viewsets.ModelViewSet):
     search_fields = ['name', 'province', 'city', 'location', 'description']
     filterset_fields = ['province', 'city', 'is_active']
     
+    permission_classes = [permissions.AllowAny]
+
     def get_permissions(self):
-        if self.action in ['create', 'update', 'partial_update', 'destroy']:
-            permission_classes = [permissions.IsAuthenticated]
-        else:
-            permission_classes = [permissions.AllowAny]
-        return [permission() for permission in permission_classes]
+        if self.action in ('create', 'update', 'partial_update', 'destroy'):
+            return [permissions.IsAuthenticated()]
+        if self.action in ('update_statistics', 'update_group_statistics', 'clear_cache', 'warm_cache', 'cache_info'):
+            return [DataManager()]
+        return super().get_permissions()
     
     @method_decorator(cache_page(60 * 10))  # 缓存10分钟
     def list(self, request, *args, **kwargs):
@@ -78,7 +81,7 @@ class GroupViewSet(viewsets.ModelViewSet):
         GroupCacheManager.clear_all_group_cache()
     
     def perform_update(self, serializer):
-        if not self.request.user.can_manage_group(self.get_object()):
+        if not self.request.user.can_manage_group(serializer.instance):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied('只能编辑自己管理的社团')
         super().perform_update(serializer)
@@ -365,10 +368,11 @@ class GroupVideosView(generics.ListAPIView):
     获取指定社团的所有视频
     """
     serializer_class = VideoSerializer
+    pagination_class = LargeResultsSetPagination
     permission_classes = [permissions.AllowAny]
     
     def get_queryset(self):
         group_id = self.kwargs['group_id']
         return Video.objects.filter(
             group_id=group_id
-        ).select_related('group', 'competition').prefetch_related('tags', 'events__competition')
+        ).select_related('group', 'competition', 'uploaded_by').prefetch_related('tags', 'events__competition').order_by('-created_at', '-id')

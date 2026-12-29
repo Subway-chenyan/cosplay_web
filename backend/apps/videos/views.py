@@ -7,13 +7,14 @@ from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
-from django.db.models import Count, Q
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.db.models import Count, F, Q
 import pandas as pd
 import io
 
 import json
 import os
-import re
 import tempfile
 import uuid
 from datetime import datetime, timedelta
@@ -30,7 +31,6 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 import threading
 import pandas as pd
-import requests
 
 # 导入upload_data模块
 import sys
@@ -59,19 +59,21 @@ def load_upload_config():
     config_path = os.path.join(settings.BASE_DIR, 'upload_data', 'config.json')
     try:
         with open(config_path, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except:
-        return {
-            "upload_key": "cosplay_upload_key_2024",
-            "max_file_size": 52428800,
-            "allowed_extensions": [".xlsx", ".xls", ".csv"]
-        }
+            config = json.load(f)
+            if isinstance(config, dict):
+                return config
+    except (OSError, ValueError):
+        pass
+    return {
+        "max_file_size": 52428800,
+        "allowed_extensions": [".xlsx", ".xls", ".csv"]
+    }
 
 def verify_upload_key(request):
     """验证上传密钥"""
     config = load_upload_config()
     upload_key = request.headers.get('X-Upload-Key') or request.POST.get('upload_key')
-    return upload_key == config.get('upload_key')
+    return bool(upload_key) and upload_key == config.get('upload_key')
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
@@ -81,7 +83,7 @@ def verify_upload_key_api(request):
         upload_key = request.data.get('upload_key')
         config = load_upload_config()
         
-        if upload_key == config.get('upload_key'):
+        if upload_key and upload_key == config.get('upload_key'):
             return Response({
                 'valid': True,
                 'message': '密钥验证成功'
@@ -307,6 +309,7 @@ def get_import_status(request, task_id):
             'error': f'获取状态失败: {str(e)}'
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+from .bilibili import InvalidLink, get_metadata
 from .models import Video
 from .serializers import (
     VideoSerializer, VideoListSerializer,  BulkImportSerializer,
@@ -344,7 +347,8 @@ class VideoViewSet(viewsets.ModelViewSet):
     """
     视频视图集
     """
-    queryset = Video.objects.all()
+    queryset = Video.objects.select_related('group', 'competition', 'uploaded_by').prefetch_related('tags')
+    permission_classes = [permissions.AllowAny]
     serializer_class = VideoSerializer
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_class = VideoFilter
@@ -357,7 +361,7 @@ class VideoViewSet(viewsets.ModelViewSet):
         'award_records__award__name',
         'award_records__drama_name',
     ]
-    ordering_fields = ['id', 'created_at', 'year', 'play_count', 'like_count']
+    ordering_fields = ['id', 'created_at', 'year', 'title']
     ordering = ['-created_at', '-id']
     pagination_class = OptimizedVideoPagination
     
@@ -366,15 +370,17 @@ class VideoViewSet(viewsets.ModelViewSet):
             return VideoListSerializer
         return VideoSerializer
     
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action == 'retrieve':
+            return queryset.prefetch_related('events__competition')
+        return queryset
+
     def get_permissions(self):
-        """
-        根据动作获取权限
-        """
-        if self.action in ['create', 'update', 'partial_update', 'destroy', 'link_event', 'unlink_event']:
-            permission_classes = [permissions.IsAuthenticated]
-        else:
-            permission_classes = [permissions.AllowAny]
-        return [permission() for permission in permission_classes]
+        if self.action in ('create', 'update', 'partial_update', 'destroy'):
+            return [permissions.IsAuthenticated()]
+        # Preserve each @action's declared permissions.
+        return super().get_permissions()
 
     @action(
         detail=False,
@@ -413,6 +419,7 @@ class VideoViewSet(viewsets.ModelViewSet):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied('只能管理自己管理社团的视频')
     
+    @transaction.atomic
     def perform_create(self, serializer):
         group = serializer.validated_data.get('group')
         if not self.request.user.can_manage_data():
@@ -421,14 +428,15 @@ class VideoViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied('只能为自己管理的社团上传视频')
         serializer.save(uploaded_by=self.request.user)
 
+    @transaction.atomic
     def perform_update(self, serializer):
-        instance = self.get_object()
+        instance = serializer.instance
         target_group = serializer.validated_data.get('group', instance.group)
         if not self.request.user.can_manage_data():
             if not instance.group or not self.request.user.can_manage_group(instance.group):
                 from rest_framework.exceptions import PermissionDenied
                 raise PermissionDenied('只能编辑自己管理社团的视频')
-            if target_group and not self.request.user.can_manage_group(target_group):
+            if not self.request.user.can_manage_group(target_group):
                 from rest_framework.exceptions import PermissionDenied
                 raise PermissionDenied('不能把视频转移到未管理的社团')
         serializer.save()
@@ -442,46 +450,17 @@ class VideoViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], permission_classes=[permissions.IsAuthenticated], url_path='bilibili-metadata')
     def bilibili_metadata(self, request):
-        """根据 B 站链接获取视频基础信息。"""
-        url = (request.data.get('url') or '').strip()
-        bv_match = re.search(r'(BV[0-9A-Za-z]+)', url)
-        if not bv_match:
-            return Response({'error': '请提供有效的 B 站视频链接'}, status=status.HTTP_400_BAD_REQUEST)
-
-        bvid = bv_match.group(1)
-        api_url = 'https://api.bilibili.com/x/web-interface/view'
+        if not (request.user.can_manage_data() or
+                (request.user.role == 'contributor' and request.user.managed_groups.exists())):
+            return Response({'error': '需要视频管理权限。'}, status=status.HTTP_403_FORBIDDEN)
+        value = request.data.get('url') if isinstance(request.data, dict) else None
         try:
-            resp = requests.get(
-                api_url,
-                params={'bvid': bvid},
-                headers={
-                    'User-Agent': 'Mozilla/5.0',
-                    'Referer': f'https://www.bilibili.com/video/{bvid}/',
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as exc:
-            return Response({'error': f'获取 B 站视频信息失败: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
-
-        if payload.get('code') != 0 or not payload.get('data'):
-            return Response({'error': payload.get('message') or '未找到该 B 站视频'}, status=status.HTTP_400_BAD_REQUEST)
-
-        data = payload['data']
-        pubdate = data.get('pubdate')
-        year = None
-        if pubdate:
-            year = datetime.fromtimestamp(pubdate).year
-
-        return Response({
-            'bv_number': bvid,
-            'title': data.get('title') or '',
-            'description': data.get('desc') or '',
-            'thumbnail': data.get('pic') or '',
-            'url': f'https://www.bilibili.com/video/{bvid}/',
-            'year': year,
-        })
+            data = get_metadata(value)
+        except InvalidLink as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        existing = Video.objects.filter(bv_number=data['bv_number']).values_list('id', flat=True).first()
+        data['existing_id'] = str(existing) if existing else None
+        return Response(data)
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def link_event(self, request, pk=None):
@@ -496,7 +475,7 @@ class VideoViewSet(viewsets.ModelViewSet):
         from apps.competitions.models import Event
         try:
             event = Event.objects.get(pk=event_id)
-        except Event.DoesNotExist:
+        except (Event.DoesNotExist, ValidationError):
             return Response({'error': '赛事不存在'}, status=status.HTTP_404_NOT_FOUND)
 
         event.videos.add(video)
@@ -517,7 +496,7 @@ class VideoViewSet(viewsets.ModelViewSet):
         from apps.competitions.models import Event
         try:
             event = Event.objects.get(pk=event_id)
-        except Event.DoesNotExist:
+        except (Event.DoesNotExist, ValidationError):
             return Response({'error': '赛事不存在'}, status=status.HTTP_404_NOT_FOUND)
 
         event.videos.remove(video)
@@ -583,6 +562,17 @@ class VideoViewSet(viewsets.ModelViewSet):
         """
         查询导入任务状态
         """
+        if not request.user.can_import_data():
+            return Response({'error': '需要编辑及以上权限'}, status=status.HTTP_403_FORBIDDEN)
+        cache_key = f"import_task_{task_id}"
+        task_data = cache.get(cache_key)
+
+        if not task_data:
+            return Response({
+                'error': '任务不存在或已过期'
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        return Response(task_data)
 
     @action(
         detail=False,
@@ -614,15 +604,17 @@ class VideoViewSet(viewsets.ModelViewSet):
             
             # 年份统计
             year_stats = videos.values('year').annotate(
-                count=models.Count('id')
+                count=Count('id')
             ).order_by('year')
             
             # 总视频数
             total_count = videos.count()
             
             # 奖项统计
-            award_stats = videos.values('award__name').annotate(
-                count=models.Count('id')
+            award_stats = videos.filter(award_records__award__competition_id=competition_id).values(
+                award__name=F('award_records__award__name')
+            ).annotate(
+                count=Count('id', distinct=True)
             ).order_by('-count')
             
             return Response({
@@ -632,10 +624,8 @@ class VideoViewSet(viewsets.ModelViewSet):
                 'competition_id': competition_id
             })
             
-        except Exception as e:
-            return Response({
-                'error': f'获取统计信息失败: {str(e)}'
-            }, status=status.HTTP_400_BAD_REQUEST)
+        except (ValueError, ValidationError):
+            return Response({'error': '请检查比赛编号。'}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(
         detail=False,
@@ -652,7 +642,7 @@ class VideoViewSet(viewsets.ModelViewSet):
             self.pagination_class = LargeResultsSetPagination
             
             # 获取基础查询集
-            queryset = self.queryset.filter(competition_id=competition_id)
+            queryset = self.queryset.filter(competition_id=competition_id).prefetch_related('events__competition')
             
             # 应用筛选
             year = request.query_params.get('year')
@@ -661,12 +651,12 @@ class VideoViewSet(viewsets.ModelViewSet):
                 
             award = request.query_params.get('award')
             if award:
-                queryset = queryset.filter(award__name=award)
+                queryset = queryset.filter(award_records__award__name=award, award_records__award__competition_id=competition_id).distinct()
             
             # 应用排序
             ordering = request.query_params.get('ordering', '-created_at')
-            if ordering in ['year', '-year', 'play_count', '-play_count', 'like_count', '-like_count']:
-                queryset = queryset.order_by(ordering)
+            if ordering in ['year', '-year', 'created_at', '-created_at', 'title', '-title']:
+                queryset = queryset.order_by(ordering, '-id')
             
             # 分页和序列化
             page = self.paginate_queryset(queryset)
@@ -677,20 +667,9 @@ class VideoViewSet(viewsets.ModelViewSet):
             serializer = self.get_serializer(queryset, many=True)
             return Response(serializer.data)
             
-        except Exception as e:
-            return Response({
-                'error': f'获取视频列表失败: {str(e)}'
-            }, status=status.HTTP_400_BAD_REQUEST)
-        cache_key = f"import_task_{task_id}"
-        task_data = cache.get(cache_key)
-        
-        if not task_data:
-            return Response({
-                'error': '任务不存在或已过期'
-            }, status=status.HTTP_404_NOT_FOUND)
-        
-        return Response(task_data)
-    
+        except (ValueError, ValidationError):
+            return Response({'error': '请检查比赛编号和年份。'}, status=status.HTTP_400_BAD_REQUEST)
+
     @action(
         detail=False,
         methods=['get'],
@@ -751,7 +730,10 @@ class VideoViewSet(viewsets.ModelViewSet):
         搜索社团（用于视频创建时选择社团）
         """
         search_query = request.query_params.get('search', '').strip()
-        page_size = min(int(request.query_params.get('page_size', 20)), 50)  # 限制最大返回数量
+        try:
+            page_size = max(1, min(int(request.query_params.get('page_size', 20)), 50))
+        except ValueError:
+            return Response({'error': '每页条数应为数字'}, status=status.HTTP_400_BAD_REQUEST)
         
         # 构建查询条件
         queryset = Group.objects.filter(is_active=True)

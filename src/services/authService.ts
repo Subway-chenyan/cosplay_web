@@ -15,6 +15,7 @@ interface UserInfo {
   id: string
   username: string
   email: string
+  role?: string
   is_staff: boolean
   is_superuser: boolean
 }

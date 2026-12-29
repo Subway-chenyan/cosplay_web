@@ -21,7 +21,7 @@ export default defineConfig({
           'vendor-react': ['react', 'react-dom', 'react-router-dom'],
           'vendor-redux': ['@reduxjs/toolkit', 'react-redux'],
           'vendor-mui': ['@mui/material', '@emotion/react', '@emotion/styled'],
-          'vendor-echarts': ['echarts'],
+          'vendor-echarts': ['echarts/core', 'echarts/charts', 'echarts/components', 'echarts/renderers'],
           'vendor-tiptap': [
             '@tiptap/react',
             '@tiptap/starter-kit',

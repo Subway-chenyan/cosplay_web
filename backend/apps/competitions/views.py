@@ -1,8 +1,10 @@
+from apps.users.permissions import DataManagerOrReadOnly
 from rest_framework import viewsets, permissions, generics, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.filters import SearchFilter
 from django.shortcuts import get_object_or_404
+from django.core.exceptions import ValidationError
 from django.db.models import Q
 from datetime import datetime
 from .models import Competition, CompetitionYear, Event
@@ -25,21 +27,19 @@ class CompetitionViewSet(viewsets.ModelViewSet):
     """
     比赛视图集
     """
-    queryset = Competition.objects.filter()
+    queryset = Competition.objects.all()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action in ('list', 'retrieve'):
+            return queryset.prefetch_related('years__competition', 'events__competition', 'events__videos__group')
+        return queryset
+
     serializer_class = CompetitionSerializer
     filter_backends = [SearchFilter]
     search_fields = ['name', 'description']
     
-    def get_permissions(self):
-        """
-        根据操作类型设置权限
-        读取操作允许匿名访问，写入操作需要认证
-        """
-        if self.action in ['create', 'update', 'partial_update', 'destroy']:
-            permission_classes = [permissions.IsAuthenticated]
-        else:
-            permission_classes = [permissions.AllowAny]
-        return [permission() for permission in permission_classes]
+    permission_classes = [DataManagerOrReadOnly]
 
     @action(detail=True, methods=['get'])
     def years(self, request, pk=None):
@@ -82,7 +82,7 @@ class CompetitionViewSet(viewsets.ModelViewSet):
                     id=award_id,
                     competition=competition,
                 ).first()
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, ValidationError):
                 award = None
             if award is None:
                 return Response(
@@ -105,7 +105,7 @@ class CompetitionViewSet(viewsets.ModelViewSet):
     def filter_options(self, request, pk=None):
         return Response(get_competition_filter_options(self.get_object()))
     
-    @action(detail=True, methods=['patch'], permission_classes=[permissions.IsAuthenticated])
+    @action(detail=True, methods=['patch'], permission_classes=[DataManagerOrReadOnly])
     def update_config(self, request, pk=None):
         """更新比赛配置"""
         competition = self.get_object()
@@ -190,23 +190,19 @@ class CompetitionYearVideosView(generics.ListAPIView):
         return Video.objects.filter(
             competition_id=competition_id,
             year=year
-        ).select_related('group', 'competition').prefetch_related('tags')
+        ).select_related('group', 'competition', 'uploaded_by').prefetch_related('tags', 'events__competition')
 
 
 class EventViewSet(viewsets.ModelViewSet):
     """
     赛事信息视图集
     """
-    queryset = Event.objects.all()
+    queryset = Event.objects.select_related('competition').prefetch_related('videos__group')
+    pagination_class = LargeResultsSetPagination
     serializer_class = EventSerializer
     search_fields = ['title', 'description', 'region', 'competition__name']
     
-    def get_permissions(self):
-        if self.action in ['create', 'update', 'partial_update', 'destroy']:
-            permission_classes = [permissions.IsAuthenticated]
-        else:
-            permission_classes = [permissions.AllowAny]
-        return [permission() for permission in permission_classes]
+    permission_classes = [DataManagerOrReadOnly]
     
     @action(detail=False, methods=['get'])
     def by_month(self, request):
@@ -234,11 +230,13 @@ class EventViewSet(viewsets.ModelViewSet):
         from calendar import monthrange
         import datetime
         
+        if not 1 <= month <= 12 or not 1 <= year <= 9999:
+            return Response({'error': '年月超出范围'}, status=status.HTTP_400_BAD_REQUEST)
         _, last_day = monthrange(year, month)
         month_start = datetime.date(year, month, 1)
         month_end = datetime.date(year, month, last_day)
         
-        events = Event.objects.filter(
+        events = self.get_queryset().filter(
             start_date__lte=month_end,
             end_date__gte=month_start
         ).select_related('competition').order_by('start_date')
@@ -267,7 +265,7 @@ class EventViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        events = Event.objects.filter(
+        events = self.get_queryset().filter(
             start_date__lte=end_date,
             end_date__gte=start_date
         ).select_related('competition').order_by('start_date')
@@ -341,7 +339,7 @@ class EventViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(events, many=True)
         return Response(serializer.data)
 
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    @action(detail=True, methods=['post'], permission_classes=[DataManagerOrReadOnly])
     def link_video(self, request, pk=None):
         """关联视频到赛事"""
         event = self.get_object()
@@ -352,7 +350,7 @@ class EventViewSet(viewsets.ModelViewSet):
 
         try:
             video = Video.objects.get(id=video_id)
-        except Video.DoesNotExist:
+        except (Video.DoesNotExist, ValidationError):
             return Response({'error': '视频不存在'}, status=status.HTTP_404_NOT_FOUND)
 
         if event.start_date and video.year and video.year != event.start_date.year:
@@ -365,7 +363,7 @@ class EventViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(event)
         return Response(serializer.data)
 
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    @action(detail=True, methods=['post'], permission_classes=[DataManagerOrReadOnly])
     def unlink_video(self, request, pk=None):
         """取消关联视频"""
         event = self.get_object()
@@ -376,7 +374,7 @@ class EventViewSet(viewsets.ModelViewSet):
 
         try:
             video = Video.objects.get(id=video_id)
-        except Video.DoesNotExist:
+        except (Video.DoesNotExist, ValidationError):
             return Response({'error': '视频不存在'}, status=status.HTTP_404_NOT_FOUND)
 
         event.videos.remove(video)

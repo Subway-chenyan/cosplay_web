@@ -1,3 +1,4 @@
+import { parseVideoInput, normalizeBv } from '../features/videos/bilibili'
 import { useEffect, useState, useCallback } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useSelector, useDispatch } from 'react-redux'
@@ -131,14 +132,14 @@ function VideoDetailPage() {
   const [groupDetails, setGroupDetails] = useState<Group | null>(null)
   const [isAdmin, setIsAdmin] = useState(false)
   const [bindModalOpen, setBindModalOpen] = useState(false)
-  const [videoEvents, setVideoEvents] = useState<VideoEvent[]>([])
+  const videoEvents: VideoEvent[] = currentVideo?.id === id ? currentVideo?.events || [] : []
 
   useEffect(() => {
     const checkAdmin = async () => {
       if (authService.isAuthenticated()) {
         try {
           const user = await authService.getCurrentUser()
-          setIsAdmin(user.is_staff || user.is_superuser)
+          setIsAdmin(user.is_staff || user.is_superuser || user.role === 'admin' || user.role === 'editor')
         } catch { setIsAdmin(false) }
       }
     }
@@ -146,30 +147,22 @@ function VideoDetailPage() {
   }, [])
 
   useEffect(() => {
-    if (id) {
-      dispatch(fetchVideoDetail(id))
-    }
+    setIsPlayerLoaded(false)
+    if (!id) return
+    const request = dispatch(fetchVideoDetail(id))
+    return () => request.abort()
   }, [dispatch, id])
 
+  const groupId = currentVideo?.id === id ? currentVideo?.group : undefined
   useEffect(() => {
-    const fetchRelatedData = async () => {
-      if (currentVideo && currentVideo.id === id) {
-        try {
-          // 获取社团详情
-          if (currentVideo.group) {
-            const group = await groupService.getGroupById(currentVideo.group)
-            setGroupDetails(group)
-          }
-          // Set events from video data
-          setVideoEvents(currentVideo.events || [])
-        } catch (error) {
-          console.error('Error fetching related data:', error)
-        }
-      }
-    }
-
-    fetchRelatedData()
-  }, [currentVideo, id])
+    setGroupDetails(null)
+    if (!groupId) return
+    let active = true
+    groupService.getGroupById(groupId)
+      .then(group => { if (active) setGroupDetails(group) })
+      .catch(() => { if (active) setGroupDetails(null) })
+    return () => { active = false }
+  }, [groupId])
 
   const refreshVideo = () => {
     if (id) dispatch(fetchVideoDetail(id))
@@ -183,17 +176,6 @@ function VideoDetailPage() {
   }
 
   const video = currentVideo && currentVideo.id === id ? currentVideo : null
-
-  // 从B站URL提取视频ID和分P信息
-  const getBilibiliVideoInfo = (url: string) => {
-    const bvMatch = url.match(/(?:bilibili\.com\/video\/)?(BV[a-zA-Z0-9]+)/i)
-    const pageMatch = url.match(/[?&]p=(\d+)/i)
-
-    return {
-      bvNumber: bvMatch ? bvMatch[1] : null,
-      page: pageMatch ? parseInt(pageMatch[1]) : 1
-    }
-  }
 
   const handleGroupClick = () => {
     if (groupDetails) {
@@ -227,7 +209,9 @@ function VideoDetailPage() {
     )
   }
 
-  const { bvNumber, page } = getBilibiliVideoInfo(video.url)
+  const parsed = parseVideoInput(video.url || '')
+  const bvNumber = parsed?.bv || normalizeBv(video.bv_number)
+  const page = parsed?.page || 1
 
   /** Format date */
   const fmtDate = (d: string) => {
@@ -267,7 +251,8 @@ function VideoDetailPage() {
                     </div>
                   )}
                   <iframe
-                    src={`//player.bilibili.com/player.html?bvid=${bvNumber}&page=${page}&autoplay=0`}
+                    title={video.title}
+                    src={`https://player.bilibili.com/player.html?bvid=${bvNumber}&page=${page}&autoplay=0`}
                     className="w-full h-full"
                     scrolling="no"
                     frameBorder="0"

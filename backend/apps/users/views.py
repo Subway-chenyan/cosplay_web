@@ -24,7 +24,12 @@ class UserViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all()
     serializer_class = UserSerializer
     permission_classes = [permissions.IsAuthenticated]
-    
+
+    def get_permissions(self):
+        if self.action in ('create', 'destroy'):
+            return [permissions.IsAdminUser()]
+        return super().get_permissions()
+
     def get_queryset(self):
         # 检查用户是否为管理员
         if hasattr(self.request.user, 'is_admin') and self.request.user.is_admin():
@@ -54,7 +59,7 @@ class UserViewSet(viewsets.ModelViewSet):
                 Q(email__icontains=keyword)
             )
 
-        users = queryset[:20]
+        users = queryset.prefetch_related('managed_groups')[:20]
         return Response({
             'count': queryset.count(),
             'results': [

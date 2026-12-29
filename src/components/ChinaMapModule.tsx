@@ -1,18 +1,19 @@
 import React, { useRef, useEffect, useState } from 'react';
-import * as echarts from 'echarts';
-import { Search, MapPin } from 'lucide-react';
+import * as echarts from 'echarts/core';
+import { MapChart } from 'echarts/charts';
+import { GeoComponent, TooltipComponent, VisualMapContinuousComponent } from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
+import { Search } from 'lucide-react';
 import { fetchChinaGeoJSON, provinceNameMap } from '../data/chinaGeoJSON';
 import { groupService } from '../services/groupService';
+
+echarts.use([MapChart, GeoComponent, TooltipComponent, VisualMapContinuousComponent, CanvasRenderer]);
 
 interface ClubData {
   [province: string]: {
     count: number;
   };
 }
-
-
-
-
 
 interface ChinaMapModuleProps {
   className?: string;
@@ -23,13 +24,14 @@ const ChinaMapModule: React.FC<ChinaMapModuleProps> = ({ className = '', onProvi
   const onProvinceSelectRef = useRef(onProvinceSelect);
   onProvinceSelectRef.current = onProvinceSelect;
   const mapRef = useRef<HTMLDivElement>(null);
-  const chartRef = useRef<echarts.ECharts | null>(null);
+  const [retry, setRetry] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [clubData, setClubData] = useState<ClubData>({});
   const [error, setError] = useState<string | null>(null);
 
   // 获取省份统计数据
   useEffect(() => {
+    let active = true;
     const fetchProvinceData = async () => {
       try {
         setIsLoading(true);
@@ -46,29 +48,32 @@ const ChinaMapModule: React.FC<ChinaMapModuleProps> = ({ className = '', onProvi
           }
         }
 
-        setClubData(transformedData);
+        if (active) setClubData(transformedData);
       } catch (err) {
+        if (!active) return;
         console.error('获取省份数据失败:', err);
         setError('获取数据失败，请稍后重试');
       } finally {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       }
     };
 
     fetchProvinceData();
-  }, []);
+    return () => { active = false; };
+  }, [retry]);
 
   useEffect(() => {
-    if (!mapRef.current || isLoading || Object.keys(clubData).length === 0) return;
+    const container = mapRef.current;
+    if (!container || isLoading || error) return;
+    let active = true;
+    let chart: ReturnType<typeof echarts.init> | undefined;
+    const resize = () => chart?.resize();
 
     const initMap = async () => {
-      // 初始化ECharts实例
-      const chart = echarts.init(mapRef.current!);
-      chartRef.current = chart;
-
       try {
-        // 获取中国地图GeoJSON数据
         const geoData = await fetchChinaGeoJSON();
+        if (!active) return;
+        chart = echarts.init(container);
 
         // 注册中国地图
         echarts.registerMap('china', geoData);
@@ -80,30 +85,19 @@ const ChinaMapModule: React.FC<ChinaMapModuleProps> = ({ className = '', onProvi
         const maxValue = Math.max(...provinceData.map(item => item.value), 1);
 
         const option = {
-          title: {
-            text: '全国社团情报图',
-            left: 'center',
-            top: '20px',
-            textStyle: {
-              color: '#000',
-              fontSize: 24,
-              fontWeight: '900',
-              fontFamily: 'Bangers, cursive'
-            }
-          },
           tooltip: {
             trigger: 'item',
             formatter: function (params: any) {
               if (params.data) {
                 return `
                   <div style="padding: 12px; background: #000; color: #fff; border: 2px solid #d90614; font-family: sans-serif;">
-                    <div style="font-weight: 900; margin-bottom: 4px; color: #d90614; font-size: 16px; border-bottom: 1px solid #d90614;">${params.data.name}</div>
-                    <div style="font-weight: bold;">社团数量: ${params.data.value}个</div>
+                    <div style="font-weight: 900; margin-bottom: 4px; color: #d90614; font-size: 16px; border-bottom: 1px solid #d90614;">${echarts.format.encodeHTML(params.data.name)}</div>
+                    <div style="font-weight: bold;">社团数量: ${Number(params.data.value)}个</div>
                     <div style="color: #999; font-size: 10px; margin-top: 4px;">点击查看详情</div>
                   </div>
                 `;
               }
-              return `<div style="padding: 8px; background: #000; color: #fff;">${params.name}<br/>暂无社团数据</div>`;
+              return `<div style="padding: 8px; background: #000; color: #fff;">${echarts.format.encodeHTML(params.name)}<br/>暂无社团数据</div>`;
             },
             backgroundColor: 'transparent',
             borderColor: 'transparent',
@@ -189,24 +183,21 @@ const ChinaMapModule: React.FC<ChinaMapModuleProps> = ({ className = '', onProvi
           }
         });
 
-        // 响应式处理
-        const handleResize = () => {
-          chart.resize();
-        };
-        window.addEventListener('resize', handleResize);
-
-        return () => {
-          window.removeEventListener('resize', handleResize);
-          chart.dispose();
-        };
+        window.addEventListener('resize', resize);
       } catch (error) {
+        if (!active) return;
         console.error('地图初始化失败:', error);
         setError('地图初始化失败');
       }
     };
 
     initMap();
-  }, [clubData, isLoading]);
+    return () => {
+      active = false;
+      window.removeEventListener('resize', resize);
+      chart?.dispose();
+    };
+  }, [clubData, isLoading, error]);
 
   if (error) {
     return (
@@ -214,8 +205,12 @@ const ChinaMapModule: React.FC<ChinaMapModuleProps> = ({ className = '', onProvi
         <div className="text-center py-8">
           <p className="text-red-600 mb-4">{error}</p>
           <button
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+            onClick={() => {
+              setError(null);
+              setIsLoading(true);
+              setRetry(count => count + 1);
+            }}
+            className="px-4 py-2 bg-p5-red text-white border-2 border-black hover:bg-black"
           >
             重新加载
           </button>
@@ -226,25 +221,10 @@ const ChinaMapModule: React.FC<ChinaMapModuleProps> = ({ className = '', onProvi
 
   return (
     <div className={`relative group ${className}`}>
-      {/* 装饰性背景层 */}
-      <div className="absolute inset-0 bg-black translate-x-2 translate-y-2 z-0 shadow-lg"></div>
 
-      <div className="relative z-10 bg-white border-4 border-black p-6 md:p-8 overflow-hidden">
+      <div className="relative z-10 bg-white overflow-hidden">
         {/* 背景装饰 */}
         <div className="absolute top-0 right-0 w-64 h-64 p5-halftone opacity-5 -rotate-45 translate-x-32 -translate-y-32"></div>
-
-        {/* 头部 */}
-        <div className="flex items-center justify-between mb-8 border-b-4 border-black pb-4">
-          <div className="flex items-center space-x-4">
-            <div className="bg-p5-red p-3 border-2 border-black">
-              <MapPin className="w-8 h-8 text-white" />
-            </div>
-            <div>
-              <h2 className="text-xl md:text-3xl font-black text-black tracking-tight">社团分布</h2>
-              <p className="text-xs font-black text-p5-red">各地区部署状态</p>
-            </div>
-          </div>
-        </div>
 
         <div className="relative">
           {isLoading && (
@@ -256,6 +236,7 @@ const ChinaMapModule: React.FC<ChinaMapModuleProps> = ({ className = '', onProvi
             </div>
           )}
           <div
+            aria-label="全国社团分布地图"
             ref={mapRef}
             className="w-full h-96 lg:h-[550px] bg-white border-2 border-black"
             style={{ minHeight: '400px' }}

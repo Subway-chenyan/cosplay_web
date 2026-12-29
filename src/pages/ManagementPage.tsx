@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { Search, Plus, Edit, Save, AlertCircle, CheckCircle, Lock, Loader2, Users, Calendar, Upload, Trophy, X, Trash2 } from 'lucide-react'
 import { groupService } from '../services/groupService'
 import { competitionService } from '../services/competitionService'
+import { useVideoDraft } from '../features/videos/useVideoDraft'
+import { normalizeBv, parseVideoInput } from '../features/videos/bilibili'
 import { videoService } from '../services/videoService'
 import { eventService } from '../services/eventService'
 import { authService } from '../services/authService'
@@ -14,6 +16,7 @@ interface SearchableSelectProps {
   placeholder: string
   onChange: (value: string, item?: any) => void
   searchFunction?: (query: string) => Promise<any>
+  selectedLabel?: string
   optionsList?: any[]
   displayField: string
   valueField: string
@@ -31,6 +34,8 @@ interface DropdownSelectProps {
   value?: string
 }
 
+const loadCompetitionOptions = () => competitionService.getCompetitions({ page_size: 100 })
+
 const DropdownSelect: React.FC<DropdownSelectProps> = ({
   placeholder,
   onChange,
@@ -46,27 +51,18 @@ const DropdownSelect: React.FC<DropdownSelectProps> = ({
   const [selectedItem, setSelectedItem] = useState<any>(null)
 
   useEffect(() => {
+    let active = true
     setLoading(true)
     loadOptions()
-      .then(response => {
-        const optionsList = response.results || []
-        setOptions(optionsList)
+      .then(response => { if (active) setOptions(response.results || []) })
+      .catch(() => { if (active) setOptions([]) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [loadOptions])
 
-        if (value) {
-          const foundItem = optionsList.find((item: any) => item[valueField] === value)
-          if (foundItem) {
-            setSelectedItem(foundItem)
-          }
-        }
-      })
-      .catch(error => {
-        console.error('Load options error:', error)
-        setOptions([])
-      })
-      .finally(() => {
-        setLoading(false)
-      })
-  }, [loadOptions, value, valueField])
+  useEffect(() => {
+    if (value !== undefined) setSelectedItem(options.find(item => item[valueField] === value) || null)
+  }, [value, options, valueField])
 
   const handleSelect = (item: any) => {
     setSelectedItem(item)
@@ -145,6 +141,7 @@ const SearchableSelect: React.FC<SearchableSelectProps> = ({
   placeholder,
   onChange,
   searchFunction,
+  selectedLabel,
   optionsList,
   displayField,
   valueField,
@@ -157,47 +154,47 @@ const SearchableSelect: React.FC<SearchableSelectProps> = ({
   const [loading, setLoading] = useState(false)
   const [selectedItem, setSelectedItem] = useState<any>(null)
 
-  // 处理初始值
+  const searchRef = useRef(searchFunction)
+  searchRef.current = searchFunction
   useEffect(() => {
-    if (value) {
-      if (optionsList) {
-        const found = optionsList.find(opt => opt[valueField] === value);
-        if (found) setSelectedItem(found);
-      } else if (searchFunction) {
-        // 如果是异步的，可能需要通过ID加载详情，这里简化处理
-      }
-    } else {
-      setSelectedItem(null);
-    }
-  }, [value, optionsList, valueField]);
+    if (value === undefined) return
+    setSelectedItem((previous: any) => {
+      if (!value) return null
+      const item = optionsList?.find(option => option[valueField] === value)
+      if (item) return item
+      if (previous?.[valueField] === value) return previous
+      return selectedLabel ? { [displayField]: selectedLabel, [valueField]: value } : null
+    })
+  }, [value, optionsList, valueField, selectedLabel, displayField])
 
   useEffect(() => {
+    const query = searchQuery.trim()
+    setLoading(false)
     if (optionsList) {
-      if (searchQuery.trim() === '') {
-        setOptions(optionsList)
-      } else {
-        const filtered = optionsList.filter(item =>
-          item[displayField].toLowerCase().includes(searchQuery.toLowerCase())
-        )
-        setOptions(filtered)
-      }
-    } else if (searchFunction && searchQuery.length > 0) {
-      setLoading(true)
-      searchFunction(searchQuery)
-        .then(response => {
-          setOptions(response.results || [])
-        })
-        .catch(error => {
-          console.error('Search error:', error)
-          setOptions([])
-        })
-        .finally(() => {
-          setLoading(false)
-        })
-    } else {
-      setOptions([])
+      setOptions(optionsList.filter(item =>
+        item[displayField].toLowerCase().includes(query.toLowerCase())
+      ))
+      return
     }
-  }, [searchQuery, searchFunction, optionsList, displayField])
+    setOptions([])
+    if (!query || !isOpen || !searchRef.current) return
+    let active = true
+    setLoading(true)
+    const timer = setTimeout(async () => {
+      try {
+        const response = await searchRef.current?.(query)
+        if (active) setOptions(Array.isArray(response) ? response : response?.results || [])
+      } catch {
+        if (active) setOptions([])
+      } finally {
+        if (active) setLoading(false)
+      }
+    }, 250)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [searchQuery, isOpen, optionsList, displayField])
 
   const handleSelect = (item: any) => {
     setSelectedItem(item)
@@ -217,6 +214,7 @@ const SearchableSelect: React.FC<SearchableSelectProps> = ({
       <div className="relative">
         <input
           type="text"
+          aria-label={placeholder}
           placeholder={selectedItem ? selectedItem[displayField] : placeholder}
           value={searchQuery}
           onChange={(e) => {
@@ -234,12 +232,13 @@ const SearchableSelect: React.FC<SearchableSelectProps> = ({
             setTimeout(() => setIsOpen(false), 200);
           }}
           disabled={disabled}
-          className="w-full p-4 border-0 focus:ring-0 font-black uppercase italic tracking-tighter bg-gray-50 placeholder-gray-300 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="w-full p-4 border-0 focus:ring-0 font-black uppercase italic tracking-tighter bg-gray-50 placeholder-gray-600 disabled:opacity-80 disabled:cursor-not-allowed"
         />
         <div className="absolute right-4 top-1/2 -translate-y-1/2 flex items-center space-x-2">
-          {selectedItem && (
+          {selectedItem && !disabled && (
             <button
               type="button"
+              aria-label="清除选择"
               onClick={handleClear}
               className="text-p5-red hover:scale-110 transition-transform"
             >
@@ -279,20 +278,40 @@ const SearchableSelect: React.FC<SearchableSelectProps> = ({
   )
 }
 
+function searchEvents(query: string, signal?: AbortSignal) {
+  return api.get<{ results: Event[] } | Event[]>('/competitions/events/', {
+    params: { search: query.trim(), page_size: 50 }, signal,
+  })
+}
+
 const ManagementPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'video' | 'group' | 'event'>('video')
   const [groupMode, setGroupMode] = useState<'create' | 'edit'>('create')
   const [eventMode, setEventMode] = useState<'create' | 'edit'>('create')
+  const messageTimer = useRef<ReturnType<typeof setTimeout>>()
   const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null)
   const [resultDialog, setResultDialog] = useState<{ type: 'success' | 'error', text: string } | null>(null)
   const [loading, setLoading] = useState(false)
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [currentUserRole, setCurrentUserRole] = useState<string>('')
   const [managedGroups, setManagedGroups] = useState<Group[]>([])
-  const [loginForm, setLoginForm] = useState({ username: '', password: '' })
+  const [managementKey, setManagementKey] = useState('')
   const [isLoggingIn, setIsLoggingIn] = useState(false)
-  const [bilibiliUrl, setBilibiliUrl] = useState('')
-  const [isFetchingBilibili, setIsFetchingBilibili] = useState(false)
+  const draft = useVideoDraft()
+  const { form: videoForm, setForm: setVideoForm } = draft
+  const parsedInput = parseVideoInput(draft.input)
+  const preview = parseVideoInput(videoForm.url)
+  const videoFormRef = useRef<HTMLFormElement>(null)
+  const videosRequest = useRef<AbortController>()
+  const eventsRequest = useRef<AbortController>()
+  const duplicateRequest = useRef<AbortController>()
+  const [loadingDuplicate, setLoadingDuplicate] = useState(false)
+  useEffect(() => {
+    setLoadingDuplicate(false)
+    return () => duplicateRequest.current?.abort()
+  }, [draft.notice?.duplicate])
+  const [nextVideoPage, setNextVideoPage] = useState<number | null>(null)
+  const [videoListError, setVideoListError] = useState('')
   const [videoMode, setVideoMode] = useState<'create' | 'edit'>('create')
   const [selectedVideo, setSelectedVideo] = useState<Video | null>(null)
   const [managedVideos, setManagedVideos] = useState<Video[]>([])
@@ -302,19 +321,6 @@ const ManagementPage: React.FC = () => {
   const [managerSearchResults, setManagerSearchResults] = useState<UserSearchResult[]>([])
   const [managerSearching, setManagerSearching] = useState(false)
   const [managerUpdating, setManagerUpdating] = useState(false)
-
-  // 视频表单状态
-  const [videoForm, setVideoForm] = useState({
-    bv_number: '',
-    title: '',
-    description: '',
-    url: '',
-    thumbnail: '',
-    year: new Date().getFullYear(),
-    group: '',
-    competition: '',
-    uploaded_by_username: ''
-  })
 
   // 社团表单状态
   const [groupForm, setGroupForm] = useState<Partial<Group>>({
@@ -343,7 +349,7 @@ const ManagementPage: React.FC = () => {
   // 视频赛事绑定状态
   const eventSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [videoEventSearch, setVideoEventSearch] = useState('')
-  const [videoEventResults, setVideoEventResults] = useState<{ id: string; title: string; region: string; stage_display: string; start_date: string; competition_name: string }[]>([])
+  const [videoEventResults, setVideoEventResults] = useState<Event[]>([])
   const [videoEventSearching, setVideoEventSearching] = useState(false)
   const [selectedEvents, setSelectedEvents] = useState<{ id: string; title: string; competition_name: string; region: string; stage_display: string }[]>([])
 
@@ -392,17 +398,23 @@ const ManagementPage: React.FC = () => {
 
   // 检查认证状态
   useEffect(() => {
+    let active = true
     const initAuth = async () => {
-      const hasToken = authService.isAuthenticated()
-      setIsAuthenticated(hasToken)
-      if (!hasToken) return
+      if (!authService.isAuthenticated()) return
 
       try {
-        const user = await authService.getCurrentUser() as any
-        setCurrentUserRole(user.role || '')
-        if (user.role === 'contributor') {
+        const user = await authService.getCurrentUser()
+        if (!active) return
+        if (!user.is_staff && !user.is_superuser && user.role === 'viewer') {
+          setMessage({ type: 'error', text: '当前账号没有管理权限，请使用管理密钥或有权限的账号。' })
+          return
+        }
+        setIsAuthenticated(true)
+        setCurrentUserRole(user.is_staff || user.is_superuser ? 'admin' : user.role || '')
+        if (!user.is_staff && !user.is_superuser && user.role === 'contributor') {
           setGroupMode('edit')
           const groups = await groupService.getManagedGroups()
+          if (!active) return
           setManagedGroups(groups.results || [])
           if ((groups.results || []).length === 1) {
             const group = groups.results[0]
@@ -413,24 +425,28 @@ const ManagementPage: React.FC = () => {
           }
         }
       } catch (error) {
-        setCurrentUserRole('')
+        if (active) setMessage({ type: 'error', text: '暂时无法获取管理权限，请刷新重试。' })
       }
     }
     initAuth()
+    return () => { active = false }
   }, [])
 
   // 处理管理密钥验证
   const handleVerifyManagementKey = async () => {
-    if (!loginForm.username.trim()) return
+    if (!managementKey.trim() || isLoggingIn) return
 
     setIsLoggingIn(true)
     try {
-      const result = await api.verifyManagementKey(loginForm.username.trim())
+      const result = await api.verifyManagementKey(managementKey.trim())
       if (result.valid && result.token) {
+        localStorage.removeItem('refresh_token')
         localStorage.setItem('access_token', result.token)
         setIsAuthenticated(true)
-        setCurrentUserRole('')
-        showMessage('success', '验证成功，欢迎使用管理功能')
+        setCurrentUserRole('admin')
+        setActiveTab('video')
+        setMessage(null)
+        setManagementKey('')
       } else {
         showMessage('error', result.message || '验证失败')
       }
@@ -448,8 +464,13 @@ const ManagementPage: React.FC = () => {
     setIsAuthenticated(false)
     setCurrentUserRole('')
     setManagedGroups([])
-    setLoginForm({ username: '', password: '' })
-    showMessage('success', '已退出登录')
+    resetGroupForm()
+    resetVideoForm()
+    setVideoForm(prev => ({ ...prev, group: '' }))
+    loadManagedVideos('')
+    setManagementKey('')
+    setResultDialog(null)
+    setMessage(null)
   }
 
   const switchContributorTask = (task: 'video' | 'group') => {
@@ -461,47 +482,51 @@ const ManagementPage: React.FC = () => {
 
   // 显示消息
   const showMessage = (type: 'success' | 'error', text: string) => {
-    setMessage({ type, text })
-    setResultDialog({ type, text })
-    setTimeout(() => setMessage(null), 5000)
+    clearTimeout(messageTimer.current)
+    if (isAuthenticated) {
+      setMessage(null)
+      setResultDialog({ type, text })
+    } else {
+      setMessage({ type, text })
+      messageTimer.current = setTimeout(() => setMessage(null), 5000)
+    }
   }
 
   // 重置表单
   const resetVideoForm = () => {
-    setVideoForm({
-      bv_number: '',
-      title: '',
-      description: '',
-      url: '',
-      thumbnail: '',
-      year: new Date().getFullYear(),
-      group: '',
-      competition: '',
-      uploaded_by_username: ''
-    })
+    duplicateRequest.current?.abort()
+    draft.reset(isContributor ? groupForm.id : '')
+    clearEventSearch()
     setSelectedEvents([])
-    setVideoEventSearch('')
-    setVideoEventResults([])
-    setBilibiliUrl('')
     setVideoMode('create')
     setSelectedVideo(null)
   }
 
-  const loadManagedVideos = async (groupId?: string) => {
-    const targetGroupId = groupId || videoForm.group || groupForm.id
-    if (!targetGroupId) {
+  const loadManagedVideos = async (groupId?: string, page = 1) => {
+    const targetGroupId = groupId ?? (videoForm.group || groupForm.id)
+    videosRequest.current?.abort()
+    setVideoListError('')
+    if (page === 1) {
       setManagedVideos([])
+      setNextVideoPage(null)
+    }
+    if (!targetGroupId) {
+      setLoadingManagedVideos(false)
       return
     }
-
+    const controller = new AbortController()
+    videosRequest.current = controller
     setLoadingManagedVideos(true)
     try {
-      const response = await videoService.getGroupVideos(targetGroupId, 1, 100)
-      setManagedVideos(response.results || [])
-    } catch (error) {
-      setManagedVideos([])
+      const response = await videoService.getGroupVideos(targetGroupId, page, 20, controller.signal)
+      if (!controller.signal.aborted) {
+        setManagedVideos(prev => page === 1 ? response.results : [...prev, ...response.results])
+        setNextVideoPage(response.next ? page + 1 : null)
+      }
+    } catch {
+      if (!controller.signal.aborted) setVideoListError('视频列表加载失败，请点击「刷新列表」重试。')
     } finally {
-      setLoadingManagedVideos(false)
+      if (!controller.signal.aborted) setLoadingManagedVideos(false)
     }
   }
 
@@ -588,9 +613,11 @@ const ManagementPage: React.FC = () => {
   }
 
   const handleVideoEditSelect = (video: Video) => {
+    duplicateRequest.current?.abort()
     setSelectedVideo(video)
     setVideoMode('edit')
-    setBilibiliUrl(video.url || '')
+    draft.reset('', video)
+    clearEventSearch()
     setSelectedEvents((video.events || []).map(event => ({
       id: event.id,
       title: event.title,
@@ -598,18 +625,21 @@ const ManagementPage: React.FC = () => {
       region: event.region || '',
       stage_display: event.stage_display || '',
     })))
-    setVideoForm({
-      bv_number: video.bv_number,
-      title: video.title,
-      description: video.description || '',
-      url: video.url || '',
-      thumbnail: video.thumbnail || '',
-      year: video.year || new Date().getFullYear(),
-      group: video.group || '',
-      competition: video.competition || '',
-      uploaded_by_username: video.uploaded_by_username || ''
-    })
-    window.scrollTo({ top: 0, behavior: 'smooth' })
+    videoFormRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  }
+
+  const editExistingVideo = async (id: string) => {
+    const controller = new AbortController()
+    duplicateRequest.current = controller
+    setLoadingDuplicate(true)
+    try {
+      const video = await videoService.getVideoById(id, controller.signal)
+      if (!controller.signal.aborted) handleVideoEditSelect(video)
+    } catch {
+      if (!controller.signal.aborted) showMessage('error', '读取已有视频失败，请稍后重试。')
+    } finally {
+      if (!controller.signal.aborted) setLoadingDuplicate(false)
+    }
   }
 
   const handleVideoDelete = async (video: Video) => {
@@ -630,43 +660,34 @@ const ManagementPage: React.FC = () => {
     }
   }
 
-  const handleFetchBilibiliMetadata = async () => {
-    if (!bilibiliUrl.trim()) {
-      showMessage('error', '请先粘贴 B 站视频链接')
-      return
-    }
-
-    setIsFetchingBilibili(true)
-    try {
-      const metadata = await videoService.fetchBilibiliMetadata(bilibiliUrl.trim())
-      setVideoForm(prev => ({
-        ...prev,
-        bv_number: metadata.bv_number || prev.bv_number,
-        title: metadata.title || prev.title,
-        description: metadata.description || prev.description,
-        url: metadata.url || bilibiliUrl.trim(),
-        thumbnail: metadata.thumbnail || prev.thumbnail,
-        year: metadata.year || prev.year,
-      }))
-      showMessage('success', '已获取 B 站视频信息，可继续修改后提交')
-    } catch (error: any) {
-      showMessage('error', error?.response?.data?.error || '获取 B 站视频信息失败')
-    } finally {
-      setIsFetchingBilibili(false)
-    }
+  const clearEventSearch = () => {
+    if (eventSearchTimerRef.current) clearTimeout(eventSearchTimerRef.current)
+    eventsRequest.current?.abort()
+    setVideoEventSearch('')
+    setVideoEventResults([])
+    setVideoEventSearching(false)
   }
 
-  // 搜索赛事用于绑定
+  useEffect(() => () => {
+    clearTimeout(messageTimer.current)
+    videosRequest.current?.abort()
+    eventsRequest.current?.abort()
+    if (eventSearchTimerRef.current) clearTimeout(eventSearchTimerRef.current)
+  }, [])
+
   const searchEventsForBinding = async (q: string) => {
+    eventsRequest.current?.abort()
+    const controller = new AbortController()
+    eventsRequest.current = controller
     setVideoEventSearching(true)
     try {
-      const url = q.trim()
-        ? `/competitions/events/?search=${encodeURIComponent(q)}&page_size=50`
-        : `/competitions/events/?page_size=50`
-      const data = await api.get<any>(url)
-      setVideoEventResults(Array.isArray(data) ? data : (data as any).results || [])
-    } catch { setVideoEventResults([]) }
-    finally { setVideoEventSearching(false) }
+      const data = await searchEvents(q, controller.signal)
+      if (!controller.signal.aborted) setVideoEventResults(Array.isArray(data) ? data : data.results || [])
+    } catch {
+      if (!controller.signal.aborted) setVideoEventResults([])
+    } finally {
+      if (!controller.signal.aborted) setVideoEventSearching(false)
+    }
   }
 
   const resetGroupForm = () => {
@@ -711,7 +732,8 @@ const ManagementPage: React.FC = () => {
   }
 
   // 处理赛事选择（用于编辑）
-  const handleEventSelect = (_eventId: string, event: Event) => {
+  const handleEventSelect = (_eventId: string, event: Event | null) => {
+    if (!event) return resetEventForm()
     setSelectedEventForEdit(event)
     setEventForm({
       id: event.id,
@@ -746,8 +768,8 @@ const ManagementPage: React.FC = () => {
         contact: eventForm.contact || '',
         website: eventForm.website || '',
         promotional_image: eventForm.promotional_image || '',
-        region: '',
-        stage: '' as const,
+        region: selectedEventForEdit?.region || '',
+        stage: selectedEventForEdit?.stage || ('' as const),
       }
 
       if (eventMode === 'create') {
@@ -768,7 +790,17 @@ const ManagementPage: React.FC = () => {
   }
 
   // 处理社团选择（用于编辑）
-  const handleGroupSelect = (_groupId: string, group: Group) => {
+  const handleGroupSelect = (_groupId: string, group: Group | null) => {
+    if (!group) {
+      resetGroupForm()
+      if (isContributor) {
+        resetVideoForm()
+        setVideoForm(prev => ({ ...prev, group: '' }))
+        loadManagedVideos('')
+      }
+      return
+    }
+    if (isContributor && group.id !== videoForm.group && selectedVideo) resetVideoForm()
     setSelectedGroupForEdit(group)
     setGroupForm({
       id: group.id,
@@ -816,59 +848,51 @@ const ManagementPage: React.FC = () => {
   // 提交视频表单
   const handleVideoSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!videoForm.url.trim() || !videoForm.bv_number.trim() || !videoForm.title.trim()) {
-      showMessage('error', '请先粘贴 B 站链接并补全视频标题/BV号')
+    if (loading || draft.notice?.duplicate) return
+    const bv = normalizeBv(videoForm.bv_number)
+    const original = videoMode === 'edit' && videoForm.bv_number === selectedVideo?.bv_number && videoForm.url === selectedVideo.url
+    if (!original && (!bv || parseVideoInput(videoForm.url)?.bv !== bv)) {
+      showMessage('error', '请检查 BV 号和视频链接，或直接填写完整的 BV 号。')
       return
     }
+    if (!videoForm.title.trim() || !videoForm.year) {
+      showMessage('error', '请填写视频标题和演出年份。')
+      return
+    }
+    draft.cancel()
     setLoading(true)
-
     try {
-      // 准备提交数据，确保格式正确
       const submitData = {
-        bv_number: videoForm.bv_number,
-        title: videoForm.title,
-        description: videoForm.description,
-        url: videoForm.url,
-        thumbnail: videoForm.thumbnail,
-        year: videoForm.year,
-        group: videoForm.group || undefined, // 社团ID
-        competition: videoForm.competition || undefined, // 比赛ID
-        // 不传递uploaded_by_username，让后端处理
+        bv_number: bv || videoForm.bv_number,
+        title: videoForm.title.trim(),
+        description: videoForm.description.trim(),
+        url: videoForm.url.trim(),
+        thumbnail: videoForm.thumbnail.trim(),
+        year: Number(videoForm.year),
+        group: videoForm.group || null,
+        competition: videoForm.competition || null,
+        event_ids: selectedEvents.map(event => event.id),
       }
-
       const saved = videoMode === 'edit' && selectedVideo
         ? await videoService.updateVideo(selectedVideo.id, submitData)
         : await videoService.createVideo(submitData)
 
-      try {
-        const originalEventIds = new Set((selectedVideo?.events || []).map(event => event.id))
-        const selectedEventIds = new Set(selectedEvents.map(event => event.id))
-
-        if (videoMode === 'edit' && selectedVideo) {
-          for (const event of selectedVideo.events || []) {
-            if (!selectedEventIds.has(event.id)) {
-              await videoService.unlinkEvent(saved.id, event.id)
-            }
-          }
-        }
-
-        for (const ev of selectedEvents) {
-          if (videoMode === 'create' || !originalEventIds.has(ev.id)) {
-            await videoService.linkEvent(saved.id, ev.id)
-          }
-        }
-      } catch (eventError) {
-        console.error('Error syncing video events:', eventError)
-        showMessage('error', '视频已保存，但赛事绑定同步失败，请重新编辑视频确认')
-        return
-      }
-
       showMessage('success', videoMode === 'edit' ? '视频信息更新成功！' : '视频信息添加成功！')
-      await loadManagedVideos(saved.group || videoForm.group)
       resetVideoForm()
-    } catch (error) {
-      console.error('Error creating video:', error)
-      showMessage('error', '视频信息添加失败，请检查输入信息')
+      if (isContributor) await loadManagedVideos(saved.group || videoForm.group)
+    } catch (error: unknown) {
+      const data = (error as { response?: { data?: Record<string, unknown> } }).response?.data
+      const labels: Record<string, string> = {
+        bv_number: 'BV 号', title: '标题', url: '视频链接', thumbnail: '封面链接',
+        event_ids: '关联赛事', group: '社团', competition: '比赛', year: '年份',
+      }
+      const field = Object.keys(labels).find(key => data?.[key])
+      const messages = field && data?.[field]
+      const reason = Array.isArray(messages) ? messages[0] : data?.detail
+      const message = typeof reason === 'string' && reason.length < 200 ? reason : ''
+      showMessage('error', field === 'bv_number' && /already exists|已存在/i.test(message)
+        ? '这个 BV 号已收录，请检查已有视频。'
+        : (field ? labels[field] + '：' : '') + (message || '视频保存失败，请检查信息或稍后重试。'))
     } finally {
       setLoading(false)
     }
@@ -1005,6 +1029,13 @@ const ManagementPage: React.FC = () => {
     }
   }
 
+  useEffect(() => {
+    if (!resultDialog) return
+    const close = (e: KeyboardEvent) => { if (e.key === 'Escape') setResultDialog(null) }
+    document.addEventListener('keydown', close)
+    return () => document.removeEventListener('keydown', close)
+  }, [resultDialog])
+
   // 如果未认证，显示权限验证界面
   if (!isAuthenticated) {
     return (
@@ -1046,9 +1077,9 @@ const ManagementPage: React.FC = () => {
                 </label>
                 <input
                   type="password"
-                  value={loginForm.username}
-                  onChange={(e) => setLoginForm({ ...loginForm, username: e.target.value })}
-                  onKeyPress={(e) => e.key === 'Enter' && handleVerifyManagementKey()}
+                  value={managementKey}
+                  onChange={(e) => setManagementKey(e.target.value)}
+                  onKeyDown={(e) => !e.nativeEvent.isComposing && e.key === 'Enter' && handleVerifyManagementKey()}
                   placeholder="请输入管理密钥..."
                   className="w-full p-4 border-4 border-black font-black uppercase focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50"
                 />
@@ -1056,7 +1087,7 @@ const ManagementPage: React.FC = () => {
 
               <button
                 onClick={handleVerifyManagementKey}
-                disabled={!loginForm.username.trim() || isLoggingIn}
+                disabled={!managementKey.trim() || isLoggingIn}
                 className="group relative w-full overflow-hidden"
               >
                 <div className="absolute inset-0 bg-black transform -translate-x-full group-hover:translate-x-0 transition-transform duration-300"></div>
@@ -1099,6 +1130,7 @@ const ManagementPage: React.FC = () => {
               type="button"
               onClick={() => setResultDialog(null)}
               className="absolute right-3 top-3 flex h-10 w-10 items-center justify-center border-2 border-black bg-white text-black transition-colors hover:bg-black hover:text-white"
+              autoFocus
               aria-label="关闭提示"
             >
               <X className="h-5 w-5" />
@@ -1265,9 +1297,9 @@ const ManagementPage: React.FC = () => {
               </div>
             )}
 
-            <div className="bg-white border-2 border-black p-8 md:p-12 transform -skew-x-1 relative overflow-hidden min-h-[600px]">
+            <div className="bg-white border-2 border-black p-4 md:p-12 transform md:-skew-x-1 relative overflow-hidden min-h-[600px]">
               <div className="p5-halftone absolute inset-0 opacity-5 pointer-events-none"></div>
-              <div className="relative z-10 transform skew-x-1">
+              <div className="relative z-10 transform md:skew-x-1">
                 {activeTab === 'video' && (
                   <div className="animate-in fade-in slide-in-from-left-4 duration-500">
                     <div className="flex items-center space-x-4 mb-10 border-b-8 border-p5-red pb-2">
@@ -1298,38 +1330,51 @@ const ManagementPage: React.FC = () => {
                           </button>
                         </div>
 
-                        {loadingManagedVideos ? (
+                        {loadingManagedVideos && !managedVideos.length ? (
                           <div className="py-6 text-center font-black text-gray-500">加载中...</div>
+                        ) : videoListError ? (
+                          <p role="alert" className="text-sm font-bold text-p5-red">{videoListError}</p>
                         ) : managedVideos.length > 0 ? (
                           <div className="space-y-3">
-                            {managedVideos.map(video => (
-                              <div key={video.id} className="flex flex-col gap-3 border-2 border-black bg-white p-4 md:flex-row md:items-center md:justify-between">
-                                <div className="min-w-0">
-                                  <p className="truncate font-black text-black">{video.title}</p>
-                                  <p className="mt-1 text-xs font-bold text-gray-500">
-                                    {video.bv_number} · {video.year || '年份未填'}
-                                  </p>
+                            <div className="max-h-80 overflow-y-auto space-y-3 pr-1">
+                              {managedVideos.map(video => (
+                                <div key={video.id} className="flex flex-col gap-3 border-2 border-black bg-white p-4 md:flex-row md:items-center md:justify-between">
+                                  <div className="min-w-0">
+                                    <p className="truncate font-black text-black">{video.title}</p>
+                                    <p className="mt-1 text-xs font-bold text-gray-500">
+                                      {video.bv_number} · {video.year || '年份未填'}
+                                    </p>
+                                  </div>
+                                  <div className="flex gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={loading}
+                                      onClick={() => handleVideoEditSelect(video)}
+                                      className="inline-flex items-center border-2 border-black bg-white px-3 py-2 text-sm font-black hover:bg-black hover:text-white"
+                                    >
+                                      <Edit className="mr-1 h-4 w-4" />
+                                      编辑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={loading}
+                                      onClick={() => handleVideoDelete(video)}
+                                      className="inline-flex items-center border-2 border-black bg-p5-red px-3 py-2 text-sm font-black text-white hover:bg-black"
+                                    >
+                                      <Trash2 className="mr-1 h-4 w-4" />
+                                      删除
+                                    </button>
+                                  </div>
                                 </div>
-                                <div className="flex gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleVideoEditSelect(video)}
-                                    className="inline-flex items-center border-2 border-black bg-white px-3 py-2 text-sm font-black hover:bg-black hover:text-white"
-                                  >
-                                    <Edit className="mr-1 h-4 w-4" />
-                                    编辑
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleVideoDelete(video)}
-                                    className="inline-flex items-center border-2 border-black bg-p5-red px-3 py-2 text-sm font-black text-white hover:bg-black"
-                                  >
-                                    <Trash2 className="mr-1 h-4 w-4" />
-                                    删除
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
+                              ))}
+                            </div>
+                            {nextVideoPage && (
+                              <button type="button" disabled={loadingManagedVideos}
+                                onClick={() => loadManagedVideos(undefined, nextVideoPage)}
+                                className="w-full border-2 border-black py-2 font-bold hover:bg-black hover:text-white">
+                                {loadingManagedVideos ? '加载中…' : '加载更多视频'}
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <div className="py-6 text-center font-bold text-gray-500">当前社团还没有上传视频</div>
@@ -1337,148 +1382,188 @@ const ManagementPage: React.FC = () => {
                       </div>
                     )}
 
-                    <form onSubmit={handleVideoSubmit} className="space-y-8">
-                      <div className="border-4 border-black bg-gray-50 p-6 shadow-[4px_4px_0_0_black]">
-                        <label className="mb-3 block text-xs font-black uppercase italic text-p5-red">
-                          B站视频链接 *
+                    <form ref={videoFormRef} onSubmit={handleVideoSubmit} className="scroll-mt-28 space-y-8">
+                      <section className="border-4 border-black bg-gray-50 p-4 md:p-6 shadow-[4px_4px_0_0_black]">
+                        <label htmlFor="bili-source" className="block text-base font-black text-black">
+                          从 B 站导入
                         </label>
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-[1fr_auto]">
+                        <p id="bili-hint" className="mt-1 mb-3 text-sm text-gray-600">
+                          粘贴视频链接、分享文案、短链或 BV / AV 号后自动提取。也可以在下方手动填写。
+                        </p>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
                           <input
-                            type="url"
-                            value={bilibiliUrl}
-                            onChange={(e) => {
-                              setBilibiliUrl(e.target.value)
-                              setVideoForm({ ...videoForm, url: e.target.value })
+                            id="bili-source"
+                            type="text"
+                            maxLength={2048}
+                            aria-describedby="bili-hint bili-status"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            value={draft.input}
+                            onChange={e => draft.changeInput(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                e.preventDefault()
+                                if (!draft.busy) draft.fetchDetails()
+                              }
                             }}
-                            className="w-full border-4 border-black bg-white p-4 font-bold focus:border-p5-red focus:ring-0"
-                            placeholder="https://www.bilibili.com/video/BV..."
+                            className="min-w-0 w-full border-2 border-black bg-white p-3 focus:border-p5-red focus:ring-0"
+                            placeholder="粘贴 B 站视频链接或 BV 号"
                           />
                           <button
                             type="button"
-                            onClick={handleFetchBilibiliMetadata}
-                            disabled={isFetchingBilibili}
-                            className="min-h-[56px] border-4 border-black bg-p5-red px-6 font-black uppercase italic text-white transition-all hover:bg-black disabled:opacity-50"
+                            onClick={() => draft.fetchDetails()}
+                            disabled={draft.busy || !draft.input.trim() || loading}
+                            className="flex items-center justify-center gap-2 min-h-12 border-2 border-black bg-p5-red px-5 font-black text-white hover:bg-black disabled:opacity-50"
                           >
-                            {isFetchingBilibili ? '获取中...' : '自动填充'}
+                            {draft.busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                            {draft.busy ? '提取中' : draft.notice ? '重新提取' : '自动填充'}
                           </button>
                         </div>
-                      </div>
+                        <div id="bili-status" role="status" aria-live="polite" className="text-sm font-bold">
+                          {draft.notice && (
+                            <p className={draft.notice.warning ? 'mt-3 text-amber-900' : 'mt-3 text-emerald-800'}>
+                              {draft.notice.text}
+                              {draft.notice.duplicate && (
+                                <>
+                                  <a className="ml-2 underline" href={'/video/' + draft.notice.duplicate} target="_blank" rel="noopener noreferrer">查看已收录视频</a>
+                                  {(canManageGroupBindings || currentUserRole === 'editor') && (
+                                    <button type="button" disabled={loadingDuplicate} className="ml-3 underline disabled:opacity-50"
+                                      onClick={() => draft.notice?.duplicate && editExistingVideo(draft.notice.duplicate)}>
+                                      {loadingDuplicate ? '读取中…' : '编辑已有视频'}
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </p>
+                          )}
+                          {!draft.notice && draft.input.trim() && !parsedInput && (
+                            <p className="mt-3 text-amber-900">还没有识别到视频，请检查链接或输入完整的 BV 号。</p>
+                          )}
+                        </div>
+                        {preview?.bv && (
+                          <a className="mt-3 inline-block break-all text-sm font-bold underline underline-offset-2 hover:text-p5-red"
+                            href={preview.url} target="_blank" rel="noopener noreferrer">
+                            在 B 站核对视频 · {videoForm.bv_number} · 第 {preview.page} P ↗
+                          </a>
+                        )}
+                      </section>
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                         <div className="relative">
-                          <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
+                          <label htmlFor="video-bv_number" className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
                             BV号 *
                           </label>
-                          <input
+                          <input id="video-bv_number"
                             type="text"
                             required
                             value={videoForm.bv_number}
-                            onChange={(e) => setVideoForm({ ...videoForm, bv_number: e.target.value })}
-                            className="w-full p-4 border-4 border-black font-black uppercase focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50 shadow-[4px_4px_0_0_black]"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            onChange={e => draft.changeBv(e.target.value)}
+                            className="w-full p-4 border-4 border-black font-black focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50 shadow-[4px_4px_0_0_black]"
                             placeholder="BV1234567890"
                           />
                         </div>
 
                         <div className="relative">
-                          <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
+                          <label htmlFor="video-year" className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
                             年份 *
                           </label>
-                          <input
+                          <input id="video-year"
                             type="number"
                             required
                             min="2000"
-                            max="2030"
+                            max={new Date().getFullYear() + 1}
+                            placeholder="请确认演出年份"
                             value={videoForm.year}
-                            onChange={(e) => setVideoForm({ ...videoForm, year: parseInt(e.target.value) })}
-                            className="w-full p-4 border-4 border-black font-black uppercase focus:ring-0 focus:border-p5-red transition-colors bg-gray-50 shadow-[4px_4px_0_0_black]"
+                            onChange={e => draft.edit('year', e.target.value)}
+                            className="w-full p-4 border-4 border-black font-black focus:ring-0 focus:border-p5-red transition-colors bg-gray-50 shadow-[4px_4px_0_0_black]"
                           />
                         </div>
                       </div>
 
                       <div className="relative">
-                        <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
+                        <label htmlFor="video-title" className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
                           视频标题 *
                         </label>
-                        <input
+                        <input id="video-title"
                           type="text"
                           required
+                          maxLength={255}
                           value={videoForm.title}
-                          onChange={(e) => setVideoForm({ ...videoForm, title: e.target.value })}
-                          className="w-full p-4 border-4 border-black font-black uppercase focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50 shadow-[4px_4px_0_0_black]"
+                          onChange={e => draft.edit('title', e.target.value)}
+                          className="w-full p-4 border-4 border-black font-black focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50 shadow-[4px_4px_0_0_black]"
                           placeholder="请输入视频标题..."
                         />
                       </div>
 
                       <div className="relative">
-                        <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
+                        <label htmlFor="video-description" className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
                           视频描述
                         </label>
-                        <textarea
+                        <textarea id="video-description"
                           rows={4}
                           value={videoForm.description}
-                          onChange={(e) => setVideoForm({ ...videoForm, description: e.target.value })}
+                          onChange={e => draft.edit('description', e.target.value)}
                           className="w-full p-4 border-4 border-black font-black focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50 shadow-[4px_4px_0_0_black]"
                           placeholder="请输入视频描述..."
                         />
                       </div>
 
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                        <div className="relative">
-                          <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
-                            视频链接
+                      <div className="flex flex-wrap items-center gap-4">
+                        <div className="relative min-w-0 flex-1 basis-52">
+                          <label htmlFor="video-thumbnail" className="absolute -top-3 left-4 bg-black px-2 py-0.5 text-xs font-black text-white">
+                            封面链接（选填）
                           </label>
                           <input
+                            id="video-thumbnail"
                             type="url"
-                            value={videoForm.url}
-                            onChange={(e) => setVideoForm({ ...videoForm, url: e.target.value })}
-                            className="w-full p-4 border-4 border-black font-black focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50 shadow-[4px_4px_0_0_black]"
-                            placeholder="https://..."
-                          />
-                        </div>
-
-                        <div className="relative">
-                          <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
-                            缩略图链接
-                          </label>
-                          <input
-                            type="url"
+                            maxLength={200}
                             value={videoForm.thumbnail}
-                            onChange={(e) => setVideoForm({ ...videoForm, thumbnail: e.target.value })}
-                            className="w-full p-4 border-4 border-black font-black focus:ring-0 focus:border-p5-red transition-colors placeholder-gray-300 bg-gray-50 shadow-[4px_4px_0_0_black]"
+                            onChange={e => draft.edit('thumbnail', e.target.value)}
+                            className="w-full p-4 border-4 border-black focus:border-p5-red bg-gray-50 shadow-[4px_4px_0_0_black]"
                             placeholder="https://..."
                           />
                         </div>
+                        {/^https:\/\/(?:[\w-]+\.)*hdslb\.com\//i.test(videoForm.thumbnail) && (
+                          <img key={videoForm.thumbnail} src={videoForm.thumbnail} alt="视频封面预览" referrerPolicy="no-referrer"
+                            onError={e => { e.currentTarget.hidden = true }}
+                            className="w-32 aspect-video border-2 border-black object-cover" />
+                        )}
                       </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                         <div className="relative">
                           <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
-                            社团
+                            {isContributor ? '社团 *' : '社团（选填）'}
                           </label>
                           <div className="border-4 border-black focus-within:border-p5-red transition-colors shadow-[4px_4px_0_0_black]">
                             <SearchableSelect
                               placeholder="搜索社团..."
                               onChange={(value) => {
-                                setVideoForm({ ...videoForm, group: value })
-                                if (isContributor) loadManagedVideos(value)
+                                setVideoForm(prev => ({ ...prev, group: value }))
                               }}
                               searchFunction={isContributor ? undefined : videoService.searchGroups.bind(videoService)}
                               optionsList={isContributor ? managedGroups : undefined}
                               displayField="name"
                               valueField="id"
                               value={videoForm.group}
+                              disabled={isContributor}
+                              selectedLabel={selectedVideo?.group_name}
                             />
                           </div>
                         </div>
 
                         <div className="relative">
                           <label className="block text-xs font-black text-white bg-black px-2 py-0.5 absolute -top-3 left-4 transform -skew-x-12 uppercase z-10">
-                            比赛 *
+                            比赛（选填）
                           </label>
                           <div className="border-4 border-black focus-within:border-p5-red transition-colors shadow-[4px_4px_0_0_black]">
                             <SearchableSelect
                               placeholder="搜索比赛..."
-                              onChange={(value) => setVideoForm({ ...videoForm, competition: value })}
+                              value={videoForm.competition}
+                              selectedLabel={selectedVideo?.competition_name}
+                              onChange={(value) => setVideoForm(prev => ({ ...prev, competition: value }))}
                               searchFunction={competitionService.searchCompetitions.bind(competitionService)}
                               displayField="name"
                               valueField="id"
@@ -1529,6 +1614,9 @@ const ManagementPage: React.FC = () => {
                             value={videoEventSearch}
                             onChange={(e) => {
                               const q = e.target.value
+                              eventsRequest.current?.abort()
+                              setVideoEventResults([])
+                              setVideoEventSearching(true)
                               setVideoEventSearch(q)
                               if (eventSearchTimerRef.current) clearTimeout(eventSearchTimerRef.current)
                               eventSearchTimerRef.current = setTimeout(() => searchEventsForBinding(q), 300)
@@ -1578,9 +1666,10 @@ const ManagementPage: React.FC = () => {
                         )}
                       </div>
 
-                      <div className="flex justify-end space-x-6 pt-6">
+                      <div className="flex flex-wrap justify-end gap-4 pt-6">
                         <button
                           type="button"
+                          disabled={loading}
                           onClick={resetVideoForm}
                           className="px-6 py-2 border-4 border-black text-black font-black uppercase italic hover:bg-black hover:text-white transition-all transform -skew-x-12"
                         >
@@ -1588,7 +1677,7 @@ const ManagementPage: React.FC = () => {
                         </button>
                         <button
                             type="submit"
-                          disabled={loading || (isContributor && !videoForm.group)}
+                          disabled={loading || !!draft.notice?.duplicate || (isContributor && !videoForm.group)}
                           className="px-8 py-3 bg-p5-red text-white font-black uppercase italic border-4 border-black hover:bg-black hover:shadow-[8px_8px_0_0_#d90614] transition-all transform -skew-x-12 disabled:opacity-50 disabled:cursor-not-allowed flex items-center shadow-[4px_4px_0_0_black]"
                         >
                           <span className="flex items-center transform skew-x-12">
@@ -2109,7 +2198,7 @@ const ManagementPage: React.FC = () => {
                             <SearchableSelect
                               placeholder="搜索要编辑的赛事..."
                               onChange={handleEventSelect}
-                              searchFunction={() => eventService.getAllEvents()}
+                              searchFunction={searchEvents}
                               displayField="title"
                               valueField="id"
                             />
@@ -2155,7 +2244,7 @@ const ManagementPage: React.FC = () => {
                               placeholder="选择比赛..."
                               value={eventForm.competition}
                               onChange={(value) => setEventForm({ ...eventForm, competition: value })}
-                              loadOptions={() => competitionService.getCompetitions({ page_size: 100 })}
+                              loadOptions={loadCompetitionOptions}
                               displayField="name"
                               valueField="id"
                             />

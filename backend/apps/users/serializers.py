@@ -23,10 +23,15 @@ class UserSerializer(serializers.ModelSerializer):
             'role_application_pending', 'role_application_reason',
             'role_application_date', 'role_application_group',
             'role_application_group_detail', 'role_application_group_data',
-            'is_active', 'date_joined',
+            'is_active', 'is_staff', 'is_superuser', 'date_joined',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'date_joined', 'created_at', 'updated_at']
+        # Account privileges and approval state are managed via dedicated actions.
+        read_only_fields = [
+            'id', 'role', 'is_active', 'is_staff', 'is_superuser', 'date_joined',
+            'created_at', 'updated_at', 'role_application_pending', 'role_application_reason',
+            'role_application_date', 'role_application_group', 'role_application_group_data',
+        ]
 
     def get_groups(self, obj):
         """获取用户所属社团"""

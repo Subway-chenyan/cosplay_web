@@ -18,8 +18,8 @@ class VideoFilter(django_filters.FilterSet):
     groups = UUIDInFilter(field_name='group_id', lookup_expr='in')
     competitions = UUIDInFilter(field_name='competition_id', lookup_expr='in')
 
-    tags = django_filters.CharFilter(field_name='tags__id', method='filter_by_tags')
-    styleTag = django_filters.CharFilter(method='filter_by_style_tag')
+    tags = UUIDInFilter(method='filter_by_tags')
+    styleTag = django_filters.UUIDFilter(method='filter_by_style_tag')
     ipTags = UUIDInFilter(method='filter_by_ip_tags')
     ipTag = django_filters.UUIDFilter(method='filter_by_ip_tag')
 
@@ -31,7 +31,7 @@ class VideoFilter(django_filters.FilterSet):
     def filter_by_tags(self, queryset, name, value):
         """按标签ID筛选（AND逻辑）"""
         if value:
-            tag_ids = value.split(',')
+            tag_ids = set(value)
             # 使用AND逻辑：视频必须包含所有指定的标签
             for tag_id in tag_ids:
                 queryset = queryset.filter(tags__id=tag_id)

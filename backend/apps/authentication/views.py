@@ -31,13 +31,15 @@ def load_upload_config():
     config_path = os.path.join(settings.BASE_DIR, 'upload_data', 'config.json')
     try:
         with open(config_path, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except:
-        return {
-            "upload_key": "cosplay_upload_key_2024",
-            "max_file_size": 52428800,
-            "allowed_extensions": [".xlsx", ".xls", ".csv"]
-        }
+            config = json.load(f)
+            if isinstance(config, dict):
+                return config
+    except (OSError, ValueError):
+        pass
+    return {
+        "max_file_size": 52428800,
+        "allowed_extensions": [".xlsx", ".xls", ".csv"]
+    }
 
 
 def _is_allowed_redirect_url(url):
@@ -428,33 +430,36 @@ class VerifyManagementKeyView(APIView):
                 'message': '管理密钥不能为空'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # 从配置文件中获取上传密钥，与数据导入页面使用相同的密钥
+        # 优先使用独立的管理密钥，兼容已有站点的上传配置。
         config = load_upload_config()
-        expected_key = config.get('upload_key')
+        expected_key = os.environ.get('MANAGEMENT_KEY') or config.get('upload_key')
         
         if management_key == expected_key:
             # 创建一个临时用户token用于管理操作
             try:
                 # 尝试获取管理员用户，如果不存在则创建
-                admin_user, created = User.objects.get_or_create(
+                admin_user, _ = User.objects.get_or_create(
                     username='admin_management',
                     defaults={
                         'is_staff': True,
-                        'is_superuser': True,
+                        'is_superuser': False,
+                        'role': 'admin',
                         'email': 'admin@management.local'
                     }
                 )
                 
+                if not admin_user.is_active or not admin_user.can_manage_data():
+                    return Response({'valid': False, 'message': '管理账号不可用'}, status=status.HTTP_403_FORBIDDEN)
                 refresh = RefreshToken.for_user(admin_user)
                 return Response({
                     'valid': True,
                     'message': '管理密钥验证成功',
                     'token': str(refresh.access_token)
                 }, status=status.HTTP_200_OK)
-            except Exception as e:
+            except Exception:
                 return Response({
                     'valid': False,
-                    'message': f'创建管理token失败: {str(e)}'
+                    'message': '暂时无法创建管理会话，请稍后重试'
                 }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         else:
             return Response({

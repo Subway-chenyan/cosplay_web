@@ -1,6 +1,24 @@
 import { api } from './api'
 import { HomeFilterOptions, Video, PaginatedResponse, VideoFilters } from '../types'
 
+type VideoWrite = Omit<Partial<Video>, 'group' | 'competition'> & {
+  group?: string | null
+  competition?: string | null
+  event_ids?: string[]
+}
+
+interface BilibiliMetadata {
+  bv_number: string
+  url: string
+  title: string
+  description: string
+  thumbnail: string
+  year: number | null
+  source: 'api' | 'page' | 'link'
+  warning?: string
+  existing_id?: string | null
+}
+
 interface VideoQueryParams {
   page?: number
   page_size?: number
@@ -41,21 +59,21 @@ class VideoService {
   }
 
   // 获取视频详情
-  async getVideoById(id: string): Promise<Video> {
-    return api.get<Video>(`/videos/${id}/`)
+  async getVideoById(id: string, signal?: AbortSignal): Promise<Video> {
+    return api.get<Video>(`/videos/${id}/`, { signal })
   }
 
   // 创建视频
-  async createVideo(data: Partial<Video>): Promise<Video> {
+  async createVideo(data: VideoWrite): Promise<Video> {
     return api.post<Video>('/videos/', data)
   }
 
-  async fetchBilibiliMetadata(url: string): Promise<Partial<Video>> {
-    return api.post<Partial<Video>>('/videos/bilibili-metadata/', { url })
+  async fetchBilibiliMetadata(url: string, signal?: AbortSignal): Promise<BilibiliMetadata> {
+    return api.post<BilibiliMetadata>('/videos/bilibili-metadata/', { url }, { signal })
   }
 
   // 更新视频
-  async updateVideo(id: string, data: Partial<Video>): Promise<Video> {
+  async updateVideo(id: string, data: VideoWrite): Promise<Video> {
     return api.patch<Video>(`/videos/${id}/`, data)
   }
 
@@ -113,12 +131,12 @@ class VideoService {
   }
 
   // 获取社团视频
-  async getGroupVideos(groupId: string, page: number = 1, pageSize: number = 12): Promise<PaginatedResponse<Video>> {
+  async getGroupVideos(groupId: string, page: number = 1, pageSize: number = 12, signal?: AbortSignal): Promise<PaginatedResponse<Video>> {
     const queryParams = api.buildQueryParams({
       page,
       page_size: pageSize,
     })
-    return api.get<PaginatedResponse<Video>>(`/groups/${groupId}/videos/${queryParams}`)
+    return api.get<PaginatedResponse<Video>>(`/groups/${groupId}/videos/${queryParams}`, { signal })
   }
 
   // 获取相关视频（根据标签）

@@ -86,17 +86,15 @@ axiosInstance.interceptors.response.use(
   },
   async (error) => {
     const originalRequest = error.config
+    if (!originalRequest || axios.isCancel(error)) return Promise.reject(error)
 
     // 登录/刷新接口的 401 不能再进入刷新流程：/token/refresh/ 本身也带 Authorization 头，
     // 它的 401 若触发 refreshTokenSingleFlight 会等待自己所在的刷新 Promise，造成死锁，
     // 所有请求永久挂起（token 不被清理、页面数据全部不加载）。直接放行给调用方处理。
     const isAuthEndpoint = originalRequest.url?.includes('/token/')
 
-    if (error.response?.status === 401 && !originalRequest._retry && !isAuthEndpoint) {
+    if (error.response?.status === 401 && originalRequest.headers?.Authorization && !originalRequest._retry && !isAuthEndpoint) {
       originalRequest._retry = true
-      // 原请求是否带了登录态：匿名请求被 401 拒绝属于正常鉴权，不走过期提醒流程
-      const hadAuthToken = !!originalRequest.headers?.Authorization
-
       try {
         // 尝试刷新token（并发请求共享同一次刷新）
         await refreshTokenSingleFlight()
@@ -112,10 +110,9 @@ axiosInstance.interceptors.response.use(
         localStorage.removeItem('access_token')
         localStorage.removeItem('refresh_token')
 
-        if (hadAuthToken) {
-          // 登录态已过期：弹窗提醒重新登录，并去掉认证头重试一次，
-          // 保证视频列表等公开接口的数据仍能正常加载
-          notifyAuthExpired()
+        notifyAuthExpired()
+        // 仅公开读取请求可以匿名重试，避免重复提交写操作。
+        if (originalRequest.method === 'get' || originalRequest.method === 'head') {
           originalRequest.headers.delete('Authorization')
           return axiosInstance(originalRequest)
         }

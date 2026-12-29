@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { lazy, Suspense, useEffect, useState, useCallback } from 'react'
 import { useSelector, useDispatch } from 'react-redux'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { RootState, AppDispatch } from '../store/store'
@@ -6,9 +6,10 @@ import { fetchGroups } from '../store/slices/groupsSlice'
 import SearchBar from '../components/SearchBar'
 import Pagination from '../components/Pagination'
 import ClubCard from '../components/ClubCard'
-import ChinaMapModule from '../components/ChinaMapModule'
 import { Users, MapPin } from 'lucide-react'
 import { parsePage } from '../features/serverFilters/query'
+
+const ChinaMapModule = lazy(() => import('../components/ChinaMapModule'))
 
 function GroupsPage() {
   const dispatch = useDispatch<AppDispatch>()
@@ -93,13 +94,15 @@ function GroupsPage() {
       </div>
 
       {/* China Map Module with P5 Frame */}
-      <div className="relative p-6 bg-white border-4 border-black shadow-[12px_12px_0_0_black] overflow-hidden">
+      <div className="relative p-3 md:p-6 bg-white border-4 border-black shadow-[12px_12px_0_0_black] overflow-hidden">
         <div className="absolute top-0 right-0 w-64 h-64 p5-halftone opacity-10 -rotate-45 translate-x-32 -translate-y-32"></div>
         <div className="relative z-10">
           <h2 className="text-2xl font-black text-black italic mb-6 border-l-8 border-p5-red pl-4">
             社团分布地图
           </h2>
-          <ChinaMapModule className="mb-0" onProvinceSelect={handleProvinceSelect} />
+          <Suspense fallback={<div role="status" className="grid min-h-[400px] place-items-center">正在加载社团地图…</div>}>
+            <ChinaMapModule onProvinceSelect={handleProvinceSelect} />
+          </Suspense>
         </div>
       </div>
 

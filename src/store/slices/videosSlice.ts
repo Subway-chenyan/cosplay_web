@@ -5,6 +5,7 @@ import { videoService } from '../../services/videoService'
 interface VideosState {
   videos: Video[]
   currentVideo: Video | null
+  detailRequestId?: string
   loading: boolean
   filterLoading: boolean // 新增：筛选加载状态
   error: string | null
@@ -147,8 +148,8 @@ export const fetchGroupVideos = createAsyncThunk(
 // 获取视频详情
 export const fetchVideoDetail = createAsyncThunk(
   'videos/fetchVideoDetail',
-  async (id: string) => {
-    const video = await videoService.getVideoById(id)
+  async (id: string, { signal }) => {
+    const video = await videoService.getVideoById(id, signal)
     return video
   }
 )
@@ -286,15 +287,24 @@ const videosSlice = createSlice({
         }
       })
       // 处理获取视频详情
-      .addCase(fetchVideoDetail.pending, (state) => {
+      .addCase(fetchVideoDetail.pending, (state, action) => {
+        state.detailRequestId = action.meta.requestId
         state.loading = true
         state.error = null
       })
       .addCase(fetchVideoDetail.fulfilled, (state, action) => {
+        if (state.detailRequestId !== action.meta.requestId) return
+        state.detailRequestId = undefined
         state.loading = false
         state.currentVideo = action.payload
       })
       .addCase(fetchVideoDetail.rejected, (state, action) => {
+        if (state.detailRequestId !== action.meta.requestId) return
+        state.detailRequestId = undefined
+        if (action.meta.aborted) {
+          state.loading = false
+          return
+        }
         state.loading = false
         state.error = action.error.message || '获取视频详情失败'
       })

@@ -1,4 +1,5 @@
 from collections import defaultdict
+from uuid import UUID
 
 from django.db.models import Case, CharField, Count, F, IntegerField, Value, When
 from django.db.models.functions import Cast, Coalesce, Concat
@@ -85,7 +86,8 @@ def build_competition_entries(competition, *, year=None, award=None):
         award_key=Value(None, output_field=CharField()),
     ).values(*ENTRY_VALUE_FIELDS)
 
-    return award_rows.union(video_rows, all=True).order_by(
+    # Clear model ordering inside UNION, then paginate the combined result.
+    return award_rows.order_by().union(video_rows.order_by(), all=True).order_by(
         '-sort_year',
         'sort_kind',
         '-sort_created',
@@ -99,7 +101,7 @@ def hydrate_competition_entries(rows):
     video_ids = [row['video_key'] for row in rows if row['video_key']]
 
     records = {
-        str(record.id): record
+        record.id: record
         for record in AwardRecord.objects.filter(id__in=record_ids).select_related(
             'award',
             'group',
@@ -107,7 +109,7 @@ def hydrate_competition_entries(rows):
         )
     }
     videos = {
-        str(video.id): video
+        video.id: video
         for video in Video.objects.filter(id__in=video_ids).select_related(
             'group',
             'competition',
@@ -117,8 +119,8 @@ def hydrate_competition_entries(rows):
 
     results = []
     for row in rows:
-        record = records.get(row['record_key'])
-        video = videos.get(row['video_key'])
+        record = records.get(UUID(row['record_key'])) if row['record_key'] else None
+        video = videos.get(UUID(row['video_key'])) if row['video_key'] else None
         award = record.award if record else None
         results.append({
             'entry_id': row['entry_id'],
